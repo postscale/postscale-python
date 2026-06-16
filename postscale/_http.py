@@ -1,331 +1,353 @@
 from __future__ import annotations
 
-import logging
+import asyncio
+import email.utils
+import os
 import time
-from typing import Any, Dict, Optional, Union
+from collections.abc import Mapping
+from datetime import datetime, timezone
+from typing import Any, Literal
 
 import httpx
 
-from .errors import (
-    APIError,
-    AuthenticationError,
-    InternalServerError,
-    NotFoundError,
-    RateLimitError,
-    ValidationError,
-)
-from .types import APIResponse, PaginatedResponse
-
-logger = logging.getLogger("postscale")
+from .errors import PostscaleConfigurationError
+from .types import PostscaleAPIError, PostscaleHeaders, PostscaleResult
 
 DEFAULT_BASE_URL = "https://api.postscale.io"
-DEFAULT_TIMEOUT = 30.0  # seconds
-DEFAULT_RETRIES = 3
+DEFAULT_TIMEOUT = 30.0
+DEFAULT_MAX_RETRIES = 3
+SDK_VERSION = "1.0.0"
+
+IDEMPOTENT_METHODS = {"GET", "HEAD", "OPTIONS"}
+ParseAs = Literal["json", "text", "bytes", "void"]
 
 
-class HTTPClient:
-    """Low-level HTTP client wrapper around httpx.
-
-    Handles authentication, retries with exponential backoff, error mapping,
-    and debug logging. Used internally by resource classes.
-    """
-
+class PostscaleHttpClient:
     def __init__(
         self,
-        api_key: str,
-        base_url: str = DEFAULT_BASE_URL,
-        timeout: Union[int, float] = DEFAULT_TIMEOUT,
-        retries: int = DEFAULT_RETRIES,
-        debug: bool = False,
+        api_key: str | None = None,
+        *,
+        base_url: str | None = None,
+        timeout: float = DEFAULT_TIMEOUT,
+        max_retries: int = DEFAULT_MAX_RETRIES,
+        headers: Mapping[str, str] | None = None,
+        client: httpx.Client | None = None,
+        async_client: httpx.AsyncClient | None = None,
     ) -> None:
-        self.api_key = api_key
-        self.base_url = base_url.rstrip("/")
-        self.timeout = float(timeout) if isinstance(timeout, int) and timeout > 1000 else float(timeout)
-        # If timeout was given in milliseconds (e.g. 30000), convert to seconds
-        if self.timeout > 1000:
-            self.timeout = self.timeout / 1000.0
-        self.retries = retries
-        self.debug = debug
-
-        if debug:
-            logging.basicConfig()
-            logger.setLevel(logging.DEBUG)
-
-        self._sync_client: Optional[httpx.Client] = None
-        self._async_client: Optional[httpx.AsyncClient] = None
-
-    def _get_headers(self) -> Dict[str, str]:
-        return {
-            "Authorization": f"Bearer {self.api_key}",
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-            "User-Agent": "postscale-python/0.1.0",
-        }
-
-    @property
-    def sync_client(self) -> httpx.Client:
-        if self._sync_client is None or self._sync_client.is_closed:
-            self._sync_client = httpx.Client(
-                base_url=self.base_url,
-                headers=self._get_headers(),
-                timeout=httpx.Timeout(self.timeout),
-            )
-        return self._sync_client
-
-    @property
-    def async_client(self) -> httpx.AsyncClient:
-        if self._async_client is None or self._async_client.is_closed:
-            self._async_client = httpx.AsyncClient(
-                base_url=self.base_url,
-                headers=self._get_headers(),
-                timeout=httpx.Timeout(self.timeout),
-            )
-        return self._async_client
-
-    def close(self) -> None:
-        """Close the underlying sync HTTP client."""
-        if self._sync_client is not None and not self._sync_client.is_closed:
-            self._sync_client.close()
-            self._sync_client = None
-
-    async def aclose(self) -> None:
-        """Close the underlying async HTTP client."""
-        if self._async_client is not None and not self._async_client.is_closed:
-            await self._async_client.close()
-            self._async_client = None
-
-    def _should_retry(self, status_code: int) -> bool:
-        return status_code == 429 or status_code >= 500
-
-    def _get_retry_delay(self, attempt: int, response: Optional[httpx.Response] = None) -> float:
-        """Calculate retry delay with exponential backoff.
-
-        For 429 responses, uses ``retry_after_seconds`` from the response body if available.
-        Otherwise falls back to exponential backoff: 0.5s, 1s, 2s, ...
-        """
-        if response is not None and response.status_code == 429:
-            try:
-                body = response.json()
-                retry_after = body.get("retry_after_seconds")
-                if retry_after is not None:
-                    return min(float(retry_after), 60.0)
-            except Exception:
-                pass
-        return min(0.5 * (2 ** attempt), 30.0)
-
-    def _handle_error_response(self, response: httpx.Response) -> None:
-        """Parse an error response and raise the appropriate exception."""
-        status_code = response.status_code
-        body: Dict[str, Any] = {}
-        message = f"HTTP {status_code}"
-
-        try:
-            body = response.json()
-        except Exception:
-            message = response.text or message
-
-        # Standard error format: { "success": false, "error": { "code": "...", "message": "..." } }
-        error_obj = body.get("error", {})
-        if isinstance(error_obj, dict):
-            message = error_obj.get("message", message)
-            code = error_obj.get("code", "")
-        elif isinstance(error_obj, str):
-            # Rate limit format: { "error": "rate_limit_exceeded", "message": "..." }
-            code = error_obj
-            message = body.get("message", message)
-        else:
-            code = ""
-
-        if status_code == 401:
-            raise AuthenticationError(message=message, body=body)
-
-        if status_code == 429:
-            raise RateLimitError(
-                message=message,
-                limit_type=body.get("limit_type"),
-                limit=body.get("limit"),
-                used=body.get("used"),
-                retry_after_seconds=body.get("retry_after_seconds"),
-                warming_phase=body.get("warming_phase"),
-                body=body,
+        resolved_key = api_key or os.environ.get("POSTSCALE_API_KEY")
+        if not resolved_key:
+            raise PostscaleConfigurationError(
+                "A Postscale API key is required. Pass api_key or set POSTSCALE_API_KEY."
             )
 
-        if status_code == 404:
-            raise NotFoundError(message=message, body=body)
-
-        if status_code in (400, 422):
-            raise ValidationError(message=message, status_code=status_code, body=body)
-
-        if status_code >= 500:
-            raise InternalServerError(message=message, status_code=status_code, body=body)
-
-        raise APIError(message=message, status_code=status_code, code=code, body=body)
+        self.api_key = resolved_key
+        resolved_base_url = base_url or os.environ.get("POSTSCALE_BASE_URL") or DEFAULT_BASE_URL
+        self.base_url = resolved_base_url.rstrip("/")
+        self.timeout = timeout
+        self.max_retries = max(0, max_retries)
+        self.default_headers = dict(headers or {})
+        self._client = client
+        self._async_client = async_client
+        self._owns_client = client is None
+        self._owns_async_client = async_client is None
 
     def request(
         self,
         method: str,
         path: str,
         *,
-        json: Optional[Dict[str, Any]] = None,
-        params: Optional[Dict[str, Any]] = None,
-        paginated: bool = False,
-    ) -> APIResponse:
-        """Make a synchronous HTTP request with retries.
+        json: Any = None,
+        params: Mapping[str, Any] | None = None,
+        parse_as: ParseAs = "json",
+    ) -> PostscaleResult[Any]:
+        method = method.upper()
+        attempts = self._max_attempts(method)
+        last_error: PostscaleAPIError | None = None
 
-        Args:
-            method: HTTP method (GET, POST, PUT, PATCH, DELETE).
-            path: API path (e.g., ``/v1/emails/send``).
-            json: JSON request body.
-            params: Query parameters. ``None`` values are stripped.
-            paginated: If True, return a ``PaginatedResponse``.
-
-        Returns:
-            An ``APIResponse`` or ``PaginatedResponse`` wrapping the JSON data.
-
-        Raises:
-            PostscaleError: On any API or network error.
-        """
-        # Strip None values from params
-        if params:
-            params = {k: v for k, v in params.items() if v is not None}
-            if not params:
-                params = None
-
-        last_exception: Optional[Exception] = None
-
-        for attempt in range(self.retries + 1):
+        for attempt in range(attempts):
             try:
-                logger.debug(
-                    "Request %s %s (attempt %d/%d)",
-                    method,
-                    path,
-                    attempt + 1,
-                    self.retries + 1,
-                )
-                if json is not None:
-                    logger.debug("Request body: %s", json)
-
                 response = self.sync_client.request(
-                    method=method,
-                    url=path,
+                    method,
+                    self._url(path),
                     json=json,
-                    params=params,
+                    params=_clean_params(params),
+                    headers=self._headers(),
+                )
+            except httpx.HTTPError as exc:
+                last_error = PostscaleAPIError(
+                    message=str(exc),
+                    code="application_error",
+                    status_code=None,
+                )
+                if attempt + 1 < attempts:
+                    time.sleep(_backoff(attempt))
+                    continue
+                return _failure(last_error)
+
+            headers = _response_headers(response.headers)
+            if response.is_success:
+                return PostscaleResult(
+                    data=_parse_success(response, parse_as),
+                    error=None,
+                    headers=headers,
                 )
 
-                logger.debug("Response %d: %s", response.status_code, response.text[:500])
+            body = _parse_error_body(response)
+            error = _build_api_error(response.status_code, body, headers.request_id)
+            last_error = error
+            if _should_retry(method, response.status_code, attempt, attempts):
+                time.sleep(_retry_delay(response.headers, body, attempt))
+                continue
+            return PostscaleResult(data=None, error=error, headers=headers)
 
-                if response.status_code >= 400:
-                    if self._should_retry(response.status_code) and attempt < self.retries:
-                        delay = self._get_retry_delay(attempt, response)
-                        logger.debug("Retrying after %.1fs due to %d", delay, response.status_code)
-                        time.sleep(delay)
-                        continue
-                    self._handle_error_response(response)
-
-                # 204 No Content
-                if response.status_code == 204:
-                    return APIResponse({})
-
-                data = response.json()
-                if paginated:
-                    return PaginatedResponse(data)
-                return APIResponse(data)
-
-            except (
-                httpx.ConnectError,
-                httpx.ConnectTimeout,
-                httpx.ReadTimeout,
-                httpx.WriteTimeout,
-                httpx.PoolTimeout,
-            ) as exc:
-                last_exception = exc
-                if attempt < self.retries:
-                    delay = self._get_retry_delay(attempt)
-                    logger.debug("Retrying after %.1fs due to %s", delay, type(exc).__name__)
-                    time.sleep(delay)
-                    continue
-                raise
-
-        # Should not reach here, but just in case
-        if last_exception is not None:
-            raise last_exception
-        raise RuntimeError("Unexpected retry loop exit")
+        return _failure(
+            last_error
+            or PostscaleAPIError(
+                message="Postscale API request failed after all retry attempts.",
+                code="application_error",
+                status_code=None,
+            )
+        )
 
     async def arequest(
         self,
         method: str,
         path: str,
         *,
-        json: Optional[Dict[str, Any]] = None,
-        params: Optional[Dict[str, Any]] = None,
-        paginated: bool = False,
-    ) -> APIResponse:
-        """Make an asynchronous HTTP request with retries.
+        json: Any = None,
+        params: Mapping[str, Any] | None = None,
+        parse_as: ParseAs = "json",
+    ) -> PostscaleResult[Any]:
+        method = method.upper()
+        attempts = self._max_attempts(method)
+        last_error: PostscaleAPIError | None = None
 
-        Same interface and behavior as ``request()``, but uses ``asyncio.sleep``
-        for retry delays and the async httpx client.
-        """
-        import asyncio
-
-        if params:
-            params = {k: v for k, v in params.items() if v is not None}
-            if not params:
-                params = None
-
-        last_exception: Optional[Exception] = None
-
-        for attempt in range(self.retries + 1):
+        for attempt in range(attempts):
             try:
-                logger.debug(
-                    "Async request %s %s (attempt %d/%d)",
-                    method,
-                    path,
-                    attempt + 1,
-                    self.retries + 1,
-                )
-                if json is not None:
-                    logger.debug("Request body: %s", json)
-
                 response = await self.async_client.request(
-                    method=method,
-                    url=path,
+                    method,
+                    self._url(path),
                     json=json,
-                    params=params,
+                    params=_clean_params(params),
+                    headers=self._headers(),
+                )
+            except httpx.HTTPError as exc:
+                last_error = PostscaleAPIError(
+                    message=str(exc),
+                    code="application_error",
+                    status_code=None,
+                )
+                if attempt + 1 < attempts:
+                    await asyncio.sleep(_backoff(attempt))
+                    continue
+                return _failure(last_error)
+
+            headers = _response_headers(response.headers)
+            if response.is_success:
+                return PostscaleResult(
+                    data=_parse_success(response, parse_as),
+                    error=None,
+                    headers=headers,
                 )
 
-                logger.debug("Response %d: %s", response.status_code, response.text[:500])
+            body = _parse_error_body(response)
+            error = _build_api_error(response.status_code, body, headers.request_id)
+            last_error = error
+            if _should_retry(method, response.status_code, attempt, attempts):
+                await asyncio.sleep(_retry_delay(response.headers, body, attempt))
+                continue
+            return PostscaleResult(data=None, error=error, headers=headers)
 
-                if response.status_code >= 400:
-                    if self._should_retry(response.status_code) and attempt < self.retries:
-                        delay = self._get_retry_delay(attempt, response)
-                        logger.debug("Retrying after %.1fs due to %d", delay, response.status_code)
-                        await asyncio.sleep(delay)
-                        continue
-                    self._handle_error_response(response)
+        return _failure(
+            last_error
+            or PostscaleAPIError(
+                message="Postscale API request failed after all retry attempts.",
+                code="application_error",
+                status_code=None,
+            )
+        )
 
-                if response.status_code == 204:
-                    return APIResponse({})
+    @property
+    def sync_client(self) -> httpx.Client:
+        if self._client is None or self._client.is_closed:
+            self._client = httpx.Client(timeout=self.timeout)
+            self._owns_client = True
+        return self._client
 
-                data = response.json()
-                if paginated:
-                    return PaginatedResponse(data)
-                return APIResponse(data)
+    @property
+    def async_client(self) -> httpx.AsyncClient:
+        if self._async_client is None or self._async_client.is_closed:
+            self._async_client = httpx.AsyncClient(timeout=self.timeout)
+            self._owns_async_client = True
+        return self._async_client
 
-            except (
-                httpx.ConnectError,
-                httpx.ConnectTimeout,
-                httpx.ReadTimeout,
-                httpx.WriteTimeout,
-                httpx.PoolTimeout,
-            ) as exc:
-                last_exception = exc
-                if attempt < self.retries:
-                    delay = self._get_retry_delay(attempt)
-                    logger.debug("Retrying after %.1fs due to %s", delay, type(exc).__name__)
-                    await asyncio.sleep(delay)
-                    continue
-                raise
+    def close(self) -> None:
+        if self._owns_client and self._client is not None and not self._client.is_closed:
+            self._client.close()
 
-        if last_exception is not None:
-            raise last_exception
-        raise RuntimeError("Unexpected retry loop exit")
+    async def aclose(self) -> None:
+        if (
+            self._owns_async_client
+            and self._async_client is not None
+            and not self._async_client.is_closed
+        ):
+            await self._async_client.aclose()
+
+    def _headers(self) -> dict[str, str]:
+        return {
+            **self.default_headers,
+            "Accept": "application/json",
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+            "User-Agent": f"postscale-python/{SDK_VERSION}",
+        }
+
+    def _url(self, path: str) -> str:
+        return f"{self.base_url}/{path.lstrip('/')}"
+
+    def _max_attempts(self, method: str) -> int:
+        if method not in IDEMPOTENT_METHODS:
+            return 1
+        return self.max_retries + 1
+
+
+def _clean_params(params: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    if not params:
+        return None
+    cleaned = {key: value for key, value in params.items() if value is not None}
+    return cleaned or None
+
+
+def _response_headers(headers: httpx.Headers) -> PostscaleHeaders:
+    return PostscaleHeaders(
+        headers=headers,
+        request_id=headers.get("X-Request-ID"),
+        retry_after=headers.get("Retry-After"),
+    )
+
+
+def _parse_success(response: httpx.Response, parse_as: ParseAs) -> Any:
+    if parse_as == "bytes":
+        return response.content
+    if parse_as == "text":
+        return response.text
+    if parse_as == "void" or response.status_code == 204:
+        return None
+    if not response.content:
+        return None
+    try:
+        return response.json()
+    except ValueError:
+        return response.text
+
+
+def _parse_error_body(response: httpx.Response) -> Any:
+    if not response.content:
+        return None
+    try:
+        return response.json()
+    except ValueError:
+        return response.text
+
+
+def _build_api_error(status_code: int, body: Any, request_id: str | None) -> PostscaleAPIError:
+    code, message = _parse_error_envelope(body)
+    return PostscaleAPIError(
+        message=message or f"Postscale API request failed with status {status_code}.",
+        code=code or _default_error_code(status_code),
+        status_code=status_code,
+        request_id=request_id,
+        body=body,
+    )
+
+
+def _parse_error_envelope(body: Any) -> tuple[str | None, str | None]:
+    if isinstance(body, str):
+        return None, body
+    if not isinstance(body, dict):
+        return None, None
+
+    error = body.get("error")
+    if isinstance(error, dict):
+        code = error.get("code")
+        message = error.get("message")
+        return (
+            code if isinstance(code, str) else None,
+            message if isinstance(message, str) else None,
+        )
+    if isinstance(error, str):
+        message = body.get("message")
+        return error, message if isinstance(message, str) else error
+
+    code = body.get("code")
+    message = body.get("message")
+    return (
+        code if isinstance(code, str) else None,
+        message if isinstance(message, str) else None,
+    )
+
+
+def _default_error_code(status_code: int) -> str:
+    if status_code == 401:
+        return "unauthorized"
+    if status_code == 403:
+        return "forbidden"
+    if status_code == 404:
+        return "not_found"
+    if status_code == 409:
+        return "conflict"
+    if status_code == 422:
+        return "unprocessable_entity"
+    if status_code == 429:
+        return "rate_limit_exceeded"
+    if status_code >= 500:
+        return "internal_error"
+    return "api_error"
+
+
+def _should_retry(method: str, status_code: int, attempt: int, attempts: int) -> bool:
+    return (
+        attempt + 1 < attempts
+        and method in IDEMPOTENT_METHODS
+        and (status_code == 429 or status_code >= 500)
+    )
+
+
+def _retry_delay(headers: httpx.Headers, body: Any, attempt: int) -> float:
+    retry_after = headers.get("Retry-After")
+    if retry_after:
+        parsed = _parse_retry_after(retry_after)
+        if parsed is not None:
+            return parsed
+
+    if isinstance(body, dict):
+        seconds = body.get("retry_after_seconds")
+        if isinstance(seconds, int | float) and seconds > 0:
+            return float(seconds)
+
+    return _backoff(attempt)
+
+
+def _parse_retry_after(value: str) -> float | None:
+    try:
+        seconds = float(value)
+    except ValueError:
+        parsed = email.utils.parsedate_to_datetime(value)
+        if parsed is None:
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return max(0.0, (parsed - datetime.now(timezone.utc)).total_seconds())
+    return seconds if seconds > 0 else None
+
+
+def _backoff(attempt: int) -> float:
+    return float(min(0.25 * (2**attempt), 5.0))
+
+
+def _failure(error: PostscaleAPIError) -> PostscaleResult[Any]:
+    return PostscaleResult(
+        data=None,
+        error=error,
+        headers=PostscaleHeaders(headers=httpx.Headers()),
+    )

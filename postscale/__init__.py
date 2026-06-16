@@ -1,38 +1,31 @@
-"""Postscale Python SDK - Official client library for the Postscale email API."""
+"""Official Python SDK for the Postscale email API."""
 
 from __future__ import annotations
 
+from .attachments import attachment_from_bytes, attachment_from_file
 from .client import AsyncPostscale, Postscale
-from .errors import (
-    APIError,
-    AuthenticationError,
-    InternalServerError,
-    NotFoundError,
-    PostscaleError,
-    RateLimitError,
-    ValidationError,
+from .errors import PostscaleConfigurationError, PostscaleError, PostscaleValidationError
+from .types import PostscaleAPIError, PostscaleHeaders, PostscaleResult
+from .webhook_verification import (
+    WebhookVerificationResult,
+    sign_webhook_body,
+    verify_webhook_signature,
 )
-from .types import APIResponse, PaginatedResponse
-from .webhook_verification import WebhookVerificationError, verify_signature
 
 __all__ = [
-    # Clients
-    "Postscale",
     "AsyncPostscale",
-    # Response types
-    "APIResponse",
-    "PaginatedResponse",
-    # Errors
+    "Postscale",
+    "PostscaleAPIError",
+    "PostscaleConfigurationError",
     "PostscaleError",
-    "APIError",
-    "AuthenticationError",
-    "RateLimitError",
-    "NotFoundError",
-    "ValidationError",
-    "InternalServerError",
-    "WebhookVerificationError",
-    # Utilities
-    "verify_signature",
+    "PostscaleHeaders",
+    "PostscaleResult",
+    "PostscaleValidationError",
+    "WebhookVerificationResult",
+    "attachment_from_bytes",
+    "attachment_from_file",
+    "sign_webhook_body",
+    "verify_webhook_signature",
 ]
 
-__version__ = "0.1.0"
+__version__ = "1.0.0"

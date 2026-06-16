@@ -3,96 +3,118 @@ from __future__ import annotations
 import hashlib
 import hmac
 import time
-from typing import Optional, Union
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Literal
 
-from .errors import PostscaleError
+WebhookVerificationErrorCode = Literal[
+    "missing_secret",
+    "malformed_header",
+    "missing_timestamp",
+    "missing_signature",
+    "timestamp_outside_tolerance",
+    "signature_mismatch",
+]
 
 
-class WebhookVerificationError(PostscaleError):
-    """Raised when webhook signature verification fails."""
+@dataclass(frozen=True)
+class WebhookVerificationResult:
+    valid: bool
+    code: WebhookVerificationErrorCode | None = None
+    message: str | None = None
+    timestamp: int | None = None
 
-    def __init__(self, message: str = "Webhook signature verification failed") -> None:
-        super().__init__(message)
 
-
-def verify_signature(
-    body: Union[str, bytes],
-    signature: str,
-    secret: str,
+def verify_webhook_signature(
+    body: str | bytes | bytearray | memoryview,
+    header: str | None,
+    secrets: str | Sequence[str],
     *,
-    tolerance: Optional[int] = 300,
-) -> bool:
-    """Verify a Postscale webhook signature.
+    now: int | None = None,
+    tolerance_seconds: int = 300,
+) -> WebhookVerificationResult:
+    secret_values = [secrets] if isinstance(secrets, str) else secrets
+    candidates = [secret for secret in secret_values if secret]
+    if not candidates:
+        return _invalid("missing_secret", "At least one webhook secret is required.")
 
-    Computes an HMAC-SHA256 of the raw request body using the webhook secret
-    and compares it to the provided signature. Optionally validates that the
-    timestamp in the signature is within the tolerance window.
+    parsed = _parse_header(header)
+    if isinstance(parsed, WebhookVerificationResult):
+        return parsed
 
-    The expected signature format is ``t=<unix_timestamp>,v1=<hex_digest>``.
-    If the signature is a plain hex digest (no ``t=`` prefix), timestamp
-    validation is skipped.
+    timestamp, signatures = parsed
+    current = int(time.time()) if now is None else now
+    if abs(current - timestamp) > tolerance_seconds:
+        return _invalid(
+            "timestamp_outside_tolerance",
+            "Webhook signature timestamp is outside the allowed tolerance.",
+            timestamp,
+        )
 
-    Args:
-        body: The raw request body (string or bytes).
-        signature: The signature from the ``X-Postscale-Signature`` header.
-        secret: The webhook secret key.
-        tolerance: Maximum age of the webhook in seconds. Set to ``None``
-            to disable timestamp checking. Defaults to 300 (5 minutes).
+    body_bytes = body.encode("utf-8") if isinstance(body, str) else bytes(body)
+    signed_payload = f"{timestamp}.".encode() + body_bytes
 
-    Returns:
-        ``True`` if the signature is valid.
+    for secret in candidates:
+        expected = hmac.new(secret.encode("utf-8"), signed_payload, hashlib.sha256).hexdigest()
+        for signature in signatures:
+            if hmac.compare_digest(expected, signature):
+                return WebhookVerificationResult(valid=True, timestamp=timestamp)
 
-    Raises:
-        WebhookVerificationError: If the signature is invalid or the
-            timestamp is outside the tolerance window.
-    """
-    if isinstance(body, str):
-        body_bytes = body.encode("utf-8")
-    else:
-        body_bytes = body
+    return _invalid("signature_mismatch", "Webhook signature does not match.", timestamp)
 
-    secret_bytes = secret.encode("utf-8")
 
-    # Parse signature: could be "t=<ts>,v1=<hex>" or just a hex digest
-    timestamp: Optional[int] = None
-    sig_hex: Optional[str] = None
+def sign_webhook_body(
+    body: str | bytes | bytearray | memoryview,
+    secret: str,
+    timestamp: int | None = None,
+) -> str:
+    seconds = int(time.time()) if timestamp is None else timestamp
+    body_bytes = body.encode("utf-8") if isinstance(body, str) else bytes(body)
+    signature = hmac.new(
+        secret.encode("utf-8"),
+        f"{seconds}.".encode() + body_bytes,
+        hashlib.sha256,
+    ).hexdigest()
+    return f"t={seconds},v1={signature}"
 
-    if signature.startswith("t="):
-        parts = {}
-        for part in signature.split(","):
-            key_val = part.split("=", 1)
-            if len(key_val) == 2:
-                parts[key_val[0].strip()] = key_val[1].strip()
 
-        ts_str = parts.get("t")
-        sig_hex = parts.get("v1")
+def _parse_header(header: str | None) -> tuple[int, list[str]] | WebhookVerificationResult:
+    if header is None or not header.strip():
+        return _invalid("malformed_header", "Webhook signature header is empty.")
 
-        if ts_str is not None:
-            try:
-                timestamp = int(ts_str)
-            except ValueError:
-                raise WebhookVerificationError("Invalid timestamp in signature")
+    timestamp_raw: str | None = None
+    signatures: list[str] = []
 
-        if sig_hex is None:
-            raise WebhookVerificationError("Missing v1 component in signature")
-
-        # Check timestamp tolerance
-        if tolerance is not None and timestamp is not None:
-            now = int(time.time())
-            if abs(now - timestamp) > tolerance:
-                raise WebhookVerificationError(
-                    f"Webhook timestamp is outside the tolerance of {tolerance} seconds"
+    for part in header.split(","):
+        key, separator, value = part.strip().partition("=")
+        if not key or separator != "=" or not value:
+            return _invalid("malformed_header", "Webhook signature header is malformed.")
+        if key == "t":
+            if timestamp_raw is not None:
+                return _invalid(
+                    "malformed_header",
+                    "Webhook signature header has multiple timestamps.",
                 )
+            timestamp_raw = value
+        elif key == "v1":
+            signatures.append(value)
 
-        # Compute expected signature: HMAC-SHA256 of "<timestamp>.<body>"
-        signed_payload = f"{timestamp}.".encode("utf-8") + body_bytes
-        expected = hmac.new(secret_bytes, signed_payload, hashlib.sha256).hexdigest()
-    else:
-        # Plain hex signature (no timestamp)
-        sig_hex = signature.strip()
-        expected = hmac.new(secret_bytes, body_bytes, hashlib.sha256).hexdigest()
+    if timestamp_raw is None:
+        return _invalid("missing_timestamp", "Webhook signature header is missing t=.")
+    if not signatures:
+        return _invalid("missing_signature", "Webhook signature header is missing v1=.")
 
-    if not hmac.compare_digest(expected, sig_hex):
-        raise WebhookVerificationError("Webhook signature does not match")
+    try:
+        timestamp = int(timestamp_raw)
+    except ValueError:
+        return _invalid("malformed_header", "Webhook signature timestamp is malformed.")
 
-    return True
+    return timestamp, signatures
+
+
+def _invalid(
+    code: WebhookVerificationErrorCode,
+    message: str,
+    timestamp: int | None = None,
+) -> WebhookVerificationResult:
+    return WebhookVerificationResult(valid=False, code=code, message=message, timestamp=timestamp)

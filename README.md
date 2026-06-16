@@ -1,108 +1,76 @@
 # Postscale Python SDK
 
-Official Python SDK for the [Postscale](https://postscale.io) email API.
+Official Python SDK for the Postscale email API.
 
-## Installation
+## Install
 
 ```bash
 pip install postscale
 ```
 
-## Usage
+## Send Email
 
 ```python
+import os
+
 from postscale import Postscale
 
-client = Postscale(api_key='ps_live_your_api_key')
+postscale = Postscale(os.environ["POSTSCALE_API_KEY"])
 
-result = client.emails.send(
-    from_email='hello@yourapp.com',
-    to='user@example.com',
-    subject='Welcome!',
-    html='<h1>Hello World</h1>'
+result = postscale.emails.send({
+    "from": "hello@example.com",
+    "to": ["user@example.com"],
+    "subject": "Welcome to Postscale",
+    "html_body": "<strong>It works.</strong>",
+})
+
+if result.error:
+    raise RuntimeError(f"{result.error.code}: {result.error.message}")
+
+print(result.data["message_id"])
+```
+
+The SDK keeps Postscale API-native field names. Use `html_body`, `text_body`,
+`template_id`, and `unsubscribe_scope`; the MVP SDK does not add `html` or
+`text` aliases.
+
+## Attachments
+
+```python
+from postscale import Postscale, attachment_from_file
+
+postscale = Postscale()
+
+result = postscale.emails.send({
+    "from": "hello@example.com",
+    "to": ["user@example.com"],
+    "subject": "Invoice",
+    "text_body": "Attached.",
+    "attachments": [
+        attachment_from_file("invoice.pdf", "application/pdf"),
+    ],
+})
+```
+
+Attachment helpers enforce the documented limits before sending: 10
+attachments, 25 MB per attachment, and 50 MB total decoded attachment payload.
+
+## Webhook Verification
+
+```python
+from postscale import verify_webhook_signature
+
+verified = verify_webhook_signature(
+    raw_body,
+    request.headers.get("X-Postscale-Signature"),
+    [current_secret, previous_secret],
 )
 
-print(f'Email sent: {result.id}')
+if not verified.valid:
+    return "invalid", 401
 ```
 
-### Async
-
-```python
-from postscale import AsyncPostscale
-
-client = AsyncPostscale(api_key='ps_live_your_api_key')
-
-result = await client.emails.send(
-    from_email='hello@yourapp.com',
-    to='user@example.com',
-    subject='Welcome!',
-    html='<h1>Hello World</h1>'
-)
-```
-
-## Configuration
-
-```python
-client = Postscale(
-    api_key='ps_live_your_api_key',
-    base_url='https://api.postscale.io',  # default
-    timeout=30,                            # default: 30s
-    retries=3,                             # default
-    debug=False,                           # default
-)
-```
-
-| Option | Description | Default |
-|--------|-------------|---------|
-| `api_key` | Your Postscale API key | Required |
-| `base_url` | API base URL | `https://api.postscale.io` |
-| `timeout` | Request timeout in seconds | `30` |
-| `retries` | Number of retry attempts | `3` |
-| `debug` | Enable debug logging | `False` |
-
-## API Reference
-
-### Emails
-
-```python
-client.emails.send(from_email=..., to=..., subject=..., html=..., text=...)
-client.emails.get(email_id)
-client.emails.list(**params)
-```
-
-### Domains
-
-```python
-client.domains.create(name=...)
-client.domains.get(domain_id)
-client.domains.list()
-client.domains.verify(domain_id)
-client.domains.delete(domain_id)
-```
-
-### Templates
-
-```python
-client.templates.create(name=..., subject=..., html=...)
-client.templates.get(template_id)
-client.templates.list()
-client.templates.update(template_id, **params)
-client.templates.delete(template_id)
-```
-
-### Webhooks
-
-```python
-client.webhooks.create(url=..., events=[...])
-client.webhooks.get(webhook_id)
-client.webhooks.list()
-client.webhooks.delete(webhook_id)
-```
-
-## Requirements
-
-- Python >= 3.8
-
-## License
-
-MIT
+The verifier requires the Postscale signature format:
+`t=<unix_seconds>,v1=<hex_hmac_sha256>`, signed over `<t>.<raw_body>`. It
+supports multiple `v1=` signatures and multiple candidate secrets for rotation
+windows.

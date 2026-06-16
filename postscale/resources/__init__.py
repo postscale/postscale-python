@@ -1,38 +1,41 @@
 from __future__ import annotations
 
 from .aliases import AliasesResource, AsyncAliasesResource
-from .api_keys import APIKeysResource, AsyncAPIKeysResource
-from .dkim import DKIMResource, AsyncDKIMResource
-from .domains import DomainsResource, AsyncDomainsResource
-from .emails import EmailsResource, AsyncEmailsResource
-from .inbound import InboundResource, AsyncInboundResource
-from .stats import StatsResource, AsyncStatsResource
-from .suppressions import SuppressionsResource, AsyncSuppressionsResource
-from .templates import TemplatesResource, AsyncTemplatesResource
-from .warming import WarmingResource, AsyncWarmingResource
-from .webhooks import WebhooksResource, AsyncWebhooksResource
+from .dkim import AsyncDKIMResource, DKIMResource
+from .domains import AsyncDomainsResource, DomainsResource
+from .emails import AsyncEmailsResource, EmailsResource
+from .inbound import AsyncInboundResource, InboundResource
+from .stats import AsyncStatsResource, StatsResource
+from .suppressions import AsyncSuppressionsResource, SuppressionsResource
+from .templates import AsyncTemplatesResource, TemplatesResource
+from .trust import AsyncTrustResource, TrustResource
+from .usage import AsyncUsageResource, UsageResource
+from .warming import AsyncWarmingResource, WarmingResource
+from .webhooks import AsyncWebhooksResource, WebhooksResource
 
 __all__ = [
     "AliasesResource",
     "AsyncAliasesResource",
-    "APIKeysResource",
-    "AsyncAPIKeysResource",
-    "DKIMResource",
     "AsyncDKIMResource",
-    "DomainsResource",
     "AsyncDomainsResource",
-    "EmailsResource",
     "AsyncEmailsResource",
-    "InboundResource",
     "AsyncInboundResource",
-    "StatsResource",
     "AsyncStatsResource",
-    "SuppressionsResource",
     "AsyncSuppressionsResource",
-    "TemplatesResource",
     "AsyncTemplatesResource",
-    "WarmingResource",
+    "AsyncTrustResource",
+    "AsyncUsageResource",
     "AsyncWarmingResource",
-    "WebhooksResource",
     "AsyncWebhooksResource",
+    "DKIMResource",
+    "DomainsResource",
+    "EmailsResource",
+    "InboundResource",
+    "StatsResource",
+    "SuppressionsResource",
+    "TemplatesResource",
+    "TrustResource",
+    "UsageResource",
+    "WarmingResource",
+    "WebhooksResource",
 ]
